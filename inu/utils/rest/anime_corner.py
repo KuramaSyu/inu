@@ -3,6 +3,7 @@ from selenium.webdriver.firefox.options import Options
 from pprint import pprint
 from datetime import timedelta
 import re
+import html as _html
 import asyncio
 import traceback
 from typing import *
@@ -20,7 +21,7 @@ from inu.core.api import PartialAnimeMatch, AnimeMatch
 
 log = getLogger(__name__)
 
-REGEX = r"(\d+)(th|st|nd|rd) (.+) ([\d\.]+)%"
+REGEX = r"^\s*(\d+)(th|st|nd|rd)\s+(.+?)\s+([\d\.]+)%\s*$"
 
 SEASON_LABELS = ("winter", "spring", "summer", "fall")
 MAX_WEEK_NUMBER = 14  # anime seasons never run longer than 14 weeks in practice
@@ -203,20 +204,171 @@ class AnimeCornerAPI:
         cls._polls_index_cache.ttl("index", index, POLLS_INDEX_TTL)
         return index
 
+    async def find_latest_week_with_ranking(
+        self,
+        season: str,
+        year: int,
+        start_week: int = 1,
+        max_week_number: int = MAX_WEEK_NUMBER,
+        polls_index: Optional[Dict[Tuple[str, int], List[int]]] = None,
+    ) -> Optional[int]:
+        """Probe URLs for `season`+`year` and return the highest
+        ``week_number`` that actually returns a non-empty ranking.
+
+        Args:
+            season: one of winter/spring/summer/fall
+            year: calendar year
+            start_week: 1-based week index to start probing from. Pass the
+                highest ``week_index`` the backfill has already recorded
+                for this season (e.g. via
+                :meth:`AnimeCornerHistoryManager.max_known_week_index`)
+                to avoid re-probing every week from 1 on every run – the
+                common case is a season that's been rolling for weeks and
+                we only need to check whether a new week has been added.
+                Defaults to 1 (probe every week).
+            max_week_number: upper bound to probe (defaults to
+                :data:`MAX_WEEK_NUMBER`)
+            polls_index: optional snapshot from
+                :meth:`fetch_polls_index`. When supplied and the index
+                has entries for ``(season, year)`` the function only
+                probes those weeks under the new URL scheme.
+        Returns:
+            The largest week number that returned at least 1 ranking row, or
+            ``None`` if no valid week was found (e.g. off-season or the
+            scraper is currently broken – a successful scrape is what tells
+            us "the season is published", so when no URL produces rows we
+            can't tell those two cases apart and the safest answer is
+            ``None``).
+
+        Note:
+            Anime Corner migrated to a new URL scheme (polls/vote/wNN-.../results)
+            in 2025. Older seasons still serve the old one. When the polls
+            index knows about ``(season, year)`` we only probe the new URLs
+            for that season. For seasons the index does not list (pre-migration
+            and any season whose rankings haven't been published yet) we fall
+            back to the old scheme and the
+            ``MAX_CONSECUTIVE_FAILURES`` bailout that previously guarded the
+            whole function.
+        """
+        if polls_index is None:
+            try:
+                polls_index = await self.fetch_polls_index()
+            except Exception:
+                polls_index = {}
+
+        # New scheme: only probe weeks the polls index actually lists.
+        # start_week is honoured (only probe at-or-after it).
+        if polls_index and (season, year) in polls_index:
+            available_weeks = [
+                w for w in polls_index[(season, year)]
+                if w >= max(1, start_week) and w <= MAX_WEEK_NUMBER
+            ]
+            if not available_weeks:
+                return None
+            last_valid: Optional[int] = None
+            for w in available_weeks:
+                url = build_anime_corner_url(season, year, w, scheme="new")
+                ranking = await self.fetch_ranking(url)
+                if ranking:
+                    last_valid = w
+                    continue
+                if last_valid is not None:
+                    break
+            return last_valid
+
+        # Old scheme: probe 1..max_week_number (clamped). Keep the bailout
+        # because here the URL pattern is uniform and an empty run is the
+        # only signal that scraping is broken.
+        last_valid = None
+        consecutive_failures = 0
+        MAX_CONSECUTIVE_FAILURES = 4
+        start_week = max(1, min(start_week, max_week_number))
+        for w in range(start_week, max_week_number + 1):
+            url = build_anime_corner_url(season, year, w, scheme="old")
+            ranking = await self.fetch_ranking(url)
+            if ranking:
+                last_valid = w
+                consecutive_failures = 0
+                continue
+            if last_valid is not None:
+                break
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                log.warning(
+                    f"AnimeCorner scraper failed {consecutive_failures} times "
+                    f"in a row for `{season}-{year}` (urL: {url}) – scraping may be "
+                    f"down",
+                    prefix="api",
+                )
+                return None
+        return last_valid
+
 
 def _is_new_polls_url(url: str) -> bool:
     """Return True for the polls/vote/wNN-.../results scheme."""
     return "animecorner.me/polls/vote/" in url
 
 
+_TABLE_RE = re.compile(r'<table\b[^>]*>(.*?)</table>', re.IGNORECASE | re.DOTALL)
+_TR_RE = re.compile(r'<tr\b[^>]*>(.*?)</tr>', re.IGNORECASE | re.DOTALL)
+_CELL_RE = re.compile(r'<t[dh]\b[^>]*>(.*?)</t[dh]>', re.IGNORECASE | re.DOTALL)
+
+
+def _parse_old_article_html(html: str) -> List[PartialAnimeMatch]:
+    """Parse the ``Rank | Title | Votes`` table in an old-style article.
+
+    Recent Anime Corner articles no longer list the ranking as plain
+    ``1st <name> <score>%`` lines in the article body; they embed a table.
+    Parsing that table is both more reliable and avoids accidentally
+    matching rank-like text in the prose (e.g. ``... 2nd-3rd STAGE ...``)
+    which used to shift the first page of the paginator.
+
+    Pure function so it can be tested without Selenium.
+    """
+    for table in _TABLE_RE.finditer(html):
+        rows = _TR_RE.findall(table.group(1))
+        if not rows:
+            continue
+        header = [_clean_text(cell).lower() for cell in _CELL_RE.findall(rows[0])]
+        if header[:3] != ["rank", "title", "votes"]:
+            continue
+
+        matches: List[PartialAnimeMatch] = []
+        for row in rows[1:]:
+            cells = [_clean_text(cell) for cell in _CELL_RE.findall(row)]
+            if len(cells) < 3:
+                continue
+            rank_match = re.match(r'(\d+)(st|nd|rd|th)?', cells[0], re.IGNORECASE)
+            score_match = _PCT_RE.search(cells[2])
+            if not rank_match or not score_match:
+                continue
+            matches.append(PartialAnimeMatch(
+                rank=int(rank_match.group(1)),
+                rank_suffix=(rank_match.group(2) or "").lower(),
+                name=cells[1],
+                score=float(score_match.group(1)),
+            ))
+        return matches
+    return []
+
+
 def _scrape_old_article(browser: Firefox) -> List[PartialAnimeMatch]:
-    """Old URL scheme: parse the article body line-by-line."""
+    """Old URL scheme: parse the ranking table in the article body.
+
+    Falls back to the historical line-by-line format for very old posts.
+    """
     results = browser.find_elements(by='id', value='penci-post-entry-inner')
     if not results:
         return []
-    matches: List[PartialAnimeMatch] = []
-    container_text = results[0].text if results else ""
-    for line in container_text.splitlines():
+
+    html = browser.page_source
+    matches = _parse_old_article_html(html)
+    if matches:
+        return matches
+
+    # Legacy articles render the ranking as plain text lines.
+    matches = []
+    for line in results[0].text.splitlines():
         match = re.search(REGEX, line)
         if match:
             matches.append(
@@ -334,116 +486,10 @@ _TAG_RE = re.compile(r'<[^>]+>')
 
 
 def _clean_text(s: str) -> str:
-    """Strip tags, normalise whitespace, decode a couple of HTML entities."""
+    """Strip tags, normalise whitespace and decode HTML entities."""
     s = _TAG_RE.sub('', s)
-    s = (
-        s.replace('&amp;', '&')
-         .replace('&lt;', '<')
-         .replace('&gt;', '>')
-         .replace('&quot;', '"')
-         .replace('&#39;', "'")
-         .replace('&nbsp;', ' ')
-    )
-    return re.sub(r'\s+', ' ', s).strip()
+    return re.sub(r'\s+', ' ', _html.unescape(s)).strip()
 
-    async def find_latest_week_with_ranking(
-        self,
-        season: str,
-        year: int,
-        start_week: int = 1,
-        max_week_number: int = MAX_WEEK_NUMBER,
-        polls_index: Optional[Dict[Tuple[str, int], List[int]]] = None,
-    ) -> Optional[int]:
-        """Probe URLs for `season`+`year` and return the highest
-        ``week_number`` that actually returns a non-empty ranking.
-
-        Args:
-            season: one of winter/spring/summer/fall
-            year: calendar year
-            start_week: 1-based week index to start probing from. Pass the
-                highest ``week_index`` the backfill has already recorded
-                for this season (e.g. via
-                :meth:`AnimeCornerHistoryManager.max_known_week_index`)
-                to avoid re-probing every week from 1 on every run – the
-                common case is a season that's been rolling for weeks and
-                we only need to check whether a new week has been added.
-                Defaults to 1 (probe every week).
-            max_week_number: upper bound to probe (defaults to
-                :data:`MAX_WEEK_NUMBER`)
-            polls_index: optional snapshot from
-                :meth:`fetch_polls_index`. When supplied and the index
-                has entries for ``(season, year)`` the function only
-                probes those weeks under the new URL scheme.
-        Returns:
-            The largest week number that returned at least 1 ranking row, or
-            ``None`` if no valid week was found (e.g. off-season or the
-            scraper is currently broken – a successful scrape is what tells
-            us "the season is published", so when no URL produces rows we
-            can't tell those two cases apart and the safest answer is
-            ``None``).
-
-        Note:
-            Anime Corner migrated to a new URL scheme (polls/vote/wNN-.../results)
-            in 2025. Older seasons still serve the old one. When the polls
-            index knows about ``(season, year)`` we only probe the new URLs
-            for that season. For seasons the index does not list (pre-migration
-            and any season whose rankings haven't been published yet) we fall
-            back to the old scheme and the
-            ``MAX_CONSECUTIVE_FAILURES`` bailout that previously guarded the
-            whole function.
-        """
-        if polls_index is None:
-            try:
-                polls_index = await self.fetch_polls_index()
-            except Exception:
-                polls_index = {}
-
-        # New scheme: only probe weeks the polls index actually lists.
-        # start_week is honoured (only probe at-or-after it).
-        if polls_index and (season, year) in polls_index:
-            available_weeks = [
-                w for w in polls_index[(season, year)]
-                if w >= max(1, start_week) and w <= MAX_WEEK_NUMBER
-            ]
-            if not available_weeks:
-                return None
-            last_valid: Optional[int] = None
-            for w in available_weeks:
-                url = build_anime_corner_url(season, year, w, scheme="new")
-                ranking = await self.fetch_ranking(url)
-                if ranking:
-                    last_valid = w
-                    continue
-                if last_valid is not None:
-                    break
-            return last_valid
-
-        # Old scheme: probe 1..max_week_number (clamped). Keep the bailout
-        # because here the URL pattern is uniform and an empty run is the
-        # only signal that scraping is broken.
-        last_valid = None
-        consecutive_failures = 0
-        MAX_CONSECUTIVE_FAILURES = 4
-        start_week = max(1, min(start_week, max_week_number))
-        for w in range(start_week, max_week_number + 1):
-            url = build_anime_corner_url(season, year, w, scheme="old")
-            ranking = await self.fetch_ranking(url)
-            if ranking:
-                last_valid = w
-                consecutive_failures = 0
-                continue
-            if last_valid is not None:
-                break
-            consecutive_failures += 1
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                log.warning(
-                    f"AnimeCorner scraper failed {consecutive_failures} times "
-                    f"in a row for `{season}-{year}` (urL: {url}) – scraping may be "
-                    f"down",
-                    prefix="api",
-                )
-                return None
-        return last_valid
 
 if __name__ == '__main__':
     anime_corner = AnimeCornerAPI()
