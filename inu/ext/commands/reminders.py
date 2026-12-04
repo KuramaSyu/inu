@@ -25,7 +25,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from inu.utils.db.reminders import REMINDER_UPDATE, Reminders
 from inu.utils import HikariReminder, Human, Paginator, crumble
-from inu.core import Table, Inu, InuContext
+from inu.core import Table, Inu, InuContext, get_context
 
 
 from inu.core import getLogger
@@ -46,7 +46,9 @@ async def fetch_hour_offset(id: int):
 
 @loader.error_handler
 async def handler(exc: lightbulb.exceptions.ExecutionPipelineFailedException) -> bool:
-    ctx = exc.context
+    # use the cached InuContext so an already deferred interaction is edited
+    # instead of being acknowledged a second time
+    ctx = get_context(exc.context.interaction)
     if isinstance(exc.causes[0], RuntimeError):
         with open("inu/data/text/reminder-help.txt", "r", encoding="utf-8") as f:
             txt = f.read()

@@ -2,19 +2,11 @@ from hikari import Embed, ApplicationContextType
 import lightbulb
 from lightbulb import commands, context, SlashCommand, invoke, Loader
 
-from inu.core import getLogger, BotResponseError, Inu, InuContext
+from inu.core import InuContext
 from inu.utils import Urban, Paginator, Colors
 
 
-log = getLogger(__name__)
 loader = lightbulb.Loader()
-
-@loader.error_handler
-async def handler(exc: lightbulb.exceptions.ExecutionPipelineFailedException) -> bool:
-    if isinstance(exc.causes[0], BotResponseError):
-        await exc.context.respond(exc.causes[0].bot_message)
-        return True
-    return False
 
 @loader.command
 class UrbanDictionaryCommand(
