@@ -47,8 +47,11 @@ bot = Inu.instance
 @pl.error_handler()
 async def on_error(exc: lightbulb.exceptions.ExecutionPipelineFailedException) -> bool:
     """Default Error handler
+
+    Nice errors (`BotResponseError`) are answered directly. Everything else is
+    logged with an id, gently broken to the user and - if configured - forwarded
+    to the bug channel. No error here should ever stay a silent mystery.
     """
-    
     if isinstance(exc.causes[0], BotResponseError):
         kwargs = exc.causes[0].kwargs
         content = kwargs.pop("content") or UNDEFINED
@@ -57,11 +60,132 @@ async def on_error(exc: lightbulb.exceptions.ExecutionPipelineFailedException) -
             await ctx.respond(content, **kwargs)
         except:
             await bot.rest.create_message(exc.context.channel_id, content, **kwargs)
-    else:
-        log.debug(type(exc.causes))
-        for cause in exc.causes:
-            log.error(f"{''.join(traceback.format_exception(cause))}")
+        return True
+
+    cause = exc.causes[0]
+
+    # errors that are our users' fault, not ours. No need to wake the developer.
+    if isinstance(cause, lightbulb.prefab.cooldowns.OnCooldown):
+        return await _respond_to_user(
+            exc,
+            f"Whoa, slow down. You used that command a bit too eagerly.\n"
+            f"Give it `{cause.remaining:.01f} seconds` to forget about you.",
+        )
+    if isinstance(cause, lightbulb.prefab.checks.MissingRequiredPermission):
+        perms = Human.list_(
+            [p.name.replace("_", " ").title() for p in cause.missing],
+            "`",
+            with_a_or_an=False,
+        )
+        return await _respond_to_user(
+            exc,
+            f"You'd need {perms} for that. I don't make the rules - Discord does.",
+        )
+    if isinstance(cause, lightbulb.prefab.checks.BotMissingRequiredPermissions):
+        perms = Human.list_(
+            [p.name.replace("_", " ").title() for p in cause.missing],
+            "`",
+            with_a_or_an=False,
+        )
+        return await _respond_to_user(
+            exc,
+            f"I'm missing {perms} to do that. Don't blame me, blame my role setup.",
+        )
+    if isinstance(cause, lightbulb.prefab.checks.NotOwner):
+        return await _respond_to_user(
+            exc,
+            "That's a command for my owner. You are cool, but not _that_ cool.",
+        )
+    if isinstance(cause, lightbulb.prefab.concurrency.MaxConcurrencyReached):
+        return await _respond_to_user(
+            exc,
+            "I'm already doing that for someone else. Even I only have so many hands.",
+        )
+
+    # unexpected error - sounds like a me-problem.
+    bot_name = bot.me.username[0] if bot.me else "x"
+    error_id = f"{bot.restart_num}-{bot.id_creator.create_id()}-{bot_name}"
+    tb_text = "".join(traceback.format_exception(cause))
+    command_name = _invoked_name(exc.context)
+    log.error(f"Bug #{error_id} in `{command_name}`:\n{tb_text}")
+
+    short_error = Human.short_text(str(cause) or cause.__class__.__name__, 350)
+    joke = random.choice(ERROR_JOKES)
+    content = (
+        f"Something exploded while I was doing that. **Bug #{error_id}**\n"
+        f"`{cause.__class__.__name__}`: {short_error}\n\n"
+        f"_{joke}_\n"
+        "It's logged, so my developer can pretend to be surprised about it later."
+    )
+    await _forward_to_bug_channel(error_id, command_name, cause, tb_text)
+    return await _respond_to_user(
+        exc,
+        content,
+        attachments=[hikari.files.URL(url=MAGIC_ERROR_MONSTER, filename="error-monster.png")],
+    )
+
+
+def _invoked_name(ctx: Context | None) -> str:
+    """Best effort name of the command that blew up"""
+    try:
+        return ctx.command.qualname  # type: ignore[union-attr]
+    except Exception:
+        try:
+            return ctx.invoked_with  # type: ignore[union-attr]
+        except Exception:
+            return "unknown command"
+
+
+async def _respond_to_user(
+    exc: lightbulb.exceptions.ExecutionPipelineFailedException,
+    content: str,
+    **kwargs,
+) -> bool:
+    """Answers the interaction (or the channel, if that fails). Never raises."""
+    try:
+        ctx = get_context(exc.context.interaction)
+        await ctx.respond(content, ephemeral=True, **kwargs)
+    except Exception:
+        try:
+            # a plain REST message doesn't know about `attachments`,
+            # `ephemeral` or interaction-only kwargs - keep it boring
+            safe_kwargs = {
+                k: v
+                for k, v in kwargs.items()
+                if k in ("embed", "embeds", "component", "components")
+            }
+            await bot.rest.create_message(
+                exc.context.channel_id,
+                content,
+                flags=hikari.MessageFlag.EPHEMERAL,
+                **safe_kwargs,
+            )
+        except Exception:
+            log.error(
+                "Couldn't even tell the user what went wrong:\n"
+                f"{traceback.format_exc()}"
+            )
     return True
+
+
+async def _forward_to_bug_channel(
+    error_id: str,
+    command_name: str,
+    cause: BaseException,
+    tb_text: str,
+) -> None:
+    """Drops the full traceback into the configured bug channel (if any)."""
+    with suppress(Exception):
+        await bot.rest.create_message(
+            bot.conf.bot.bug_channel_id,
+            content=(
+                f"**Bug #{error_id}** in `{command_name}`\n"
+                f"`{cause.__class__.__name__}`: {Human.short_text(str(cause), 300)}\n"
+                f"```python\n{Human.short_text(tb_text, 1600)}\n```"
+            ),
+        )
+
+
     # try:
     #     ctx: Context | None = event.context
 

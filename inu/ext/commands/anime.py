@@ -25,7 +25,9 @@ from inu.utils import (
     AnimeCharacterPaginator,
     AnimeCornerHistoryPaginator,
     MangaPaginator,
-    check_website,
+    MyAnimeList,
+    MALAPIBadRequest,
+    MALAPIUnavailable,
     MAGIC_ERROR_MONSTER,
 )
 from inu.utils.db import AnimeCornerHistoryManager
@@ -111,23 +113,29 @@ class Anime(
         pag = AnimePaginator()
         await ctx.defer()
         try:
-            await pag.start(ctx, self.name)
-        except Exception:
-            log = getLogger(__name__, "fetch_anime")
-            log.debug(traceback.format_exc())
-            url = "https://myanimelist.net/"
-            code, error = await check_website(url)
-            if code == 200:
-                await ctx.respond(
-                    f"Seems like you haven't typed in something anime like.",
-                    ephemeral=True
-                )
-            else:
-                await ctx.respond(
-                    f"Seems like [MyAnimeList]({url}) is down. Please try again later.\n_{code} - {error}_",
+            results = await MyAnimeList.search_anime(self.name)
+            if not results.get("data"):
+                raise BotResponseError(
+                    (
+                        f"MyAnimeList knows nothing called **{self.name}**.\n"
+                        "Either it doesn't exist, or you spelled it with the "
+                        "confidence of autocorrect on a good day."
+                    ),
                     ephemeral=True,
-                    attachments=[hikari.files.URL(url=MAGIC_ERROR_MONSTER, filename="error-monster.png")],
                 )
+            # pass the results along so the paginator doesn't search a second time
+            await pag.start(ctx, self.name, results=results["data"])
+        except (MALAPIUnavailable, MALAPIBadRequest) as exc:
+            raise BotResponseError(
+                (
+                    f"{exc}\n\n"
+                    "Seems like MyAnimeList is being difficult today. "
+                    "For once that's _their_ fault, not mine. "
+                    "Try again in a moment?"
+                ),
+                ephemeral=True,
+                attachments=[hikari.files.URL(url=MAGIC_ERROR_MONSTER, filename="error-monster.png")],
+            )
 
 
 @loader.command

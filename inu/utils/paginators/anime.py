@@ -26,7 +26,7 @@ from fuzzywuzzy import fuzz
 import asyncpraw
 
 from inu.core.api.anime import PartialAnimeMatch, AnimeMatch
-from inu.core import getLogger, ComponentContext, InuContext
+from inu.core import getLogger, ComponentContext, InuContext, BotResponseError
 from inu.utils import Human, Colors, MyAnimeList, Anime, AnimeCornerAPI, AnimeCornerView
 
 log = getLogger(__name__)
@@ -274,7 +274,7 @@ class AnimePaginator(Paginator):
                     else:
                         titles.append(value)
                         
-            max_ratio = max([fuzz.ratio(title.lower(), compare_name) for title in titles])
+            max_ratio = max([fuzz.ratio(title.lower(), compare_name.lower()) for title in titles])
             anime["fuzz_ratio"] = max_ratio
             if anime["fuzz_ratio"] >= 80:
                 self._results.remove(anime)
@@ -330,10 +330,14 @@ class AnimePaginator(Paginator):
                     )
                 )
             return embeds
-        if results:
+        if results is not None:
             self._results = results
-            # create embed spaceholders
+            # create embed spaceholders - note: `_fuzzy_sort_results` replaces
+            # `self._results`, so the length has to be taken before sorting
             embeds = [Embed(title="spaceholder") for _ in range(len(results))]
+            if search:
+                # keep the same ordering we'd get when searching ourselves
+                self._fuzzy_sort_results(search)
         else:
             results = await MyAnimeList.search_anime(query=search)
             # store result list
@@ -343,7 +347,14 @@ class AnimePaginator(Paginator):
             # build embeds out of results
             embeds = build_embeds(search, self._results)
         if not embeds:
-            return [hikari.Embed(title="Nothing found")]
+            raise BotResponseError(
+                (
+                    f"MyAnimeList knows nothing called **{search}**.\n"
+                    "Either it doesn't exist, or you spelled it with the "
+                    "confidence of autocorrect on a good day."
+                ),
+                ephemeral=True,
+            )
         return embeds
 
 

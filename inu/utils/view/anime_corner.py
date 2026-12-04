@@ -42,7 +42,7 @@ class AnimeCornerView:
                     else:
                         titles.append(value)
                         
-            max_ratio = max([fuzz.ratio(title.lower(), compare_name) for title in titles])
+            max_ratio = max([fuzz.ratio(title.lower(), compare_name.lower()) for title in titles])
             anime["fuzz_ratio"] = max_ratio
             if anime["fuzz_ratio"] >= 80:
                 results.remove(anime)
