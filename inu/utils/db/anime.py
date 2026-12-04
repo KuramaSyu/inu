@@ -425,16 +425,27 @@ class Anime:
         -----
             - for more information to the db record look: `{cwd}/inu/data/bot/sql/script.sql (table: myanimelist)` 
         """ 
+        def _json(value, default):
+            """Decode a nullable JSON/JSONB column, falling back to ``default``."""
+            if value is None:
+                return default
+            if isinstance(value, (str, bytes, bytearray)):
+                return json.loads(value)
+            return value
+
+        def _json_list(value):
+            return [_json(item, item) for item in (value or [])]
+
         anime = cls(
             mal_id=resp["mal_id"],
             title=resp["title"],
             title_english=resp["title_english"],
             title_japanese=resp["title_japanese"],
-            title_synonyms=resp["title_synonyms"],
+            title_synonyms=resp["title_synonyms"] or [],
             synopsis=resp["synopsis"],
             background=resp["background"],
-            related=json.loads(resp["related"]),
-            genres=[json.loads(x) for x in resp["genres"]],
+            related=_json(resp["related"], {}),
+            genres=_json_list(resp["genres"]),
             type_=resp["type"],
             episodes=resp["episodes"],
             ending_themes=resp["ending_themes"],
@@ -449,10 +460,10 @@ class Anime:
             airing_start=resp["airing_start"],
             airing_stop=resp["airing_stop"],
             image_url=resp["image_url"],
-            studios=[json.loads(x) for x in resp["studios"]],
+            studios=_json_list(resp["studios"]),
             cached_until=resp["cached_until"],
-            statistics=json.loads(resp["statistics"]),
-            recommendations=[json.loads(x) for x in resp["recommendations"]]
+            statistics=_json(resp["statistics"], {}),
+            recommendations=_json_list(resp["recommendations"])
         )
         anime._details_loaded = True
         return anime

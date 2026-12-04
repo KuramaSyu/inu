@@ -104,7 +104,7 @@ async def on_error(exc: lightbulb.exceptions.ExecutionPipelineFailedException) -
 
     # unexpected error - sounds like a me-problem.
     bot_name = bot.me.username[0] if bot.me else "x"
-    error_id = f"{bot.restart_num}-{bot.id_creator.create_id()}-{bot_name}"
+    error_id = f"{bot.restart_count}-{bot.id_creator.create_id()}-{bot_name}"
     tb_text = "".join(traceback.format_exception(cause))
     command_name = _invoked_name(exc.context)
     log.error(f"Bug #{error_id} in `{command_name}`:\n{tb_text}")
